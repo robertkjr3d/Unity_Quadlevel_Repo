@@ -1,0 +1,799 @@
+﻿using System;
+using System.Collections;
+using System.Collections.Generic;
+//using System.Diagnostics;
+using System.Linq;
+using System.IO;
+using UnityEngine;
+
+
+[RequireComponent(typeof(PiecesCreator))]
+public class ChessGameController : MonoBehaviour, ISaveable
+{
+    public static Piece[,,,] ofPieces;
+    public enum GameState
+    {
+        Init, Play, WaitingForInput, AiSearch, Finished, StopAI
+    }
+
+    public enum GameType
+    {
+        Solo,
+        Ai,
+        AiWhite
+    }
+
+    public static GameType gameType;
+
+    [SerializeField] private BoardLayout[] startingBoardLayout;
+    [SerializeField] private Board board;
+    [SerializeField] private ChessUIManager UIManager;
+    [SerializeField] private AIController aiController;
+    [SerializeField] private GameObject Drawing;
+
+    [SerializeField] bool lockFrameRate = true;
+    [SerializeField] bool autoRotateCamera = true;
+
+    public Board Board => board;
+
+    private PiecesCreator pieceCreator;
+    public ChessPlayer WhitePlayer { get; private set; }
+    public ChessPlayer BlackPlayer { get; private set; }
+    public ChessPlayer ActivePlayer { get; private set; }
+    public ChessPlayer Player { get; private set; }
+    //private List<ISaveable> saveableObjects;
+
+    public GameState state;
+
+    public static string GameFileName;
+    public static bool initDone = false;
+    public Stack<Move> GameHistory { get; set; }
+
+    private Dictionary<int, Piece> pieceWithId;
+
+    private void Awake()
+    {
+        SetDependencies();
+        CreatePlayers();
+    }
+
+    private void SetDependencies()
+    {
+        if (lockFrameRate) 
+        { 
+            QualitySettings.vSyncCount = 0;  // VSync must be disabled
+            Application.targetFrameRate = 8;
+        }
+        else
+        {
+            QualitySettings.vSyncCount = 1;
+            Application.targetFrameRate = -1;
+        }
+
+        pieceCreator = GetComponent<PiecesCreator>();
+    }
+
+    private void CreatePlayers()
+    {
+        WhitePlayer = new ChessPlayer(TeamColor.White, board);
+        BlackPlayer = new ChessPlayer(TeamColor.Black, board);
+
+        WhitePlayer.opponent = BlackPlayer;
+        BlackPlayer.opponent = WhitePlayer;
+    }
+
+    private void Start()
+    {
+        if (initDone == false && SaveManager.Instance && SaveManager.Instance.GameData.gameHistory != null)
+        {
+            initDone = true;
+            Drawing.SetActive(false);
+            SaveManager.Instance.gameObject.SetActive(false);
+            ResumeSavedGame();
+        }
+        else 
+        { 
+            StartNewGame();
+        }
+    }
+
+    IEnumerator ReplayLoadedGame()
+    {
+        List<Move> LoadedMoves = SaveManager.Instance.GameData.gameHistory;
+
+        GenerateAllPossiblePlayerMoves(ActivePlayer);
+        
+        yield return null;
+
+        Queue<Move> movesQueue = new Queue<Move>(LoadedMoves);
+
+        int currentTurn = 0;
+        int turnsInHistory = movesQueue.Count;
+
+        while (movesQueue.Count > 0)
+        {
+            Move move = movesQueue.Dequeue();
+
+            move.movedPiece = pieceWithId[move.pieceId];
+
+            if (move.capturedPieceId != -1)
+            {
+                move.capturedPiece = pieceWithId[move.capturedPieceId];
+            }
+
+            if (move.enPassantPieceId != -1)
+            {
+                move.enPassantPiece = pieceWithId[move.enPassantPieceId];
+            }
+
+            if (move.castlePieceId != -1)
+            {
+                move.castlePiece = pieceWithId[move.castlePieceId];
+            }
+
+            board.MakeMove(move, true, false);
+
+            currentTurn++;
+            LoadingPanel.Instance.UpdateProgress(currentTurn, turnsInHistory);
+
+            yield return null;
+        }
+
+        LoadingPanel.Instance.Hide();
+
+        GenerateAllPossiblePlayerMoves(ActivePlayer);
+        SetGameState(GameState.Play);
+        
+        if (gameType == GameType.Solo)
+        {
+            if (ActivePlayer == BlackPlayer)
+            {
+                Vector3 pos = new Vector3(-2.981f, -15.0f, 0.0f);
+                foreach (Camera c in Camera.allCameras)
+                {   
+                    //Rotate the board for optimum position for playing Black
+                    System.Diagnostics.Debug.WriteLine("rotated for 180degrees for black...");
+                    c.transform.RotateAround(pos, transform.up, -180f);
+                }
+            }
+
+            Drawing.SetActive(true);
+        }
+
+        if (gameType == GameType.AiWhite) //Auto-rotate the board, and get the AI to play white's first turn
+        {
+            Player = BlackPlayer;
+            Vector3 pos = new Vector3(-2.981f, -15.0f, 0.0f);
+            foreach (Camera c in Camera.allCameras)
+            { //Rotate the board for optimum position for playing Black
+                System.Diagnostics.Debug.WriteLine("rotated for 180degrees for black...");
+                c.transform.RotateAround(pos, transform.up, -180f);
+            }
+
+            if (ActivePlayer == WhitePlayer)
+            { 
+                aiController.CheckMoves();
+            }
+        }
+    }
+
+    private void ResumeSavedGame()
+    {
+        LoadingPanel.Instance.Show();
+
+        SetGameState(GameState.Init);
+        GameHistory = new Stack<Move>();
+        UIManager.HideUI();
+        board.SetDependencies(this);
+        CreatePiecesFromLayout(startingBoardLayout);
+
+        ActivePlayer = WhitePlayer;
+        //ActivePlayer = BlackPlayer;
+
+        Player = WhitePlayer;
+        //Player = BlackPlayer;
+
+        StartCoroutine(ReplayLoadedGame());
+    }
+
+    private void StartNewGame()
+    {
+        SetGameState(GameState.Init);
+        GameHistory = new Stack<Move>();
+        UIManager.HideUI();
+        board.SetDependencies(this);
+        CreatePiecesFromLayout(startingBoardLayout);
+
+        ActivePlayer = WhitePlayer;
+        //ActivePlayer = BlackPlayer;
+
+        Player = WhitePlayer;
+        //Player = BlackPlayer;
+
+        GenerateAllPossiblePlayerMoves(ActivePlayer);
+        SetGameState(GameState.Play);
+        if (gameType != GameType.Solo) //Allow the Declare-Draw button (in two-player mode)
+            Drawing.SetActive(false);
+        if (gameType == GameType.AiWhite) //Auto-rotate the board, and get the AI to play white's first turn
+        {
+            Player = BlackPlayer;
+            Vector3 pos = new Vector3(-2.981f, -15.0f, 0.0f);
+            foreach (Camera c in Camera.allCameras)
+            { //Rotate the board for optimum position for playing Black
+                System.Diagnostics.Debug.WriteLine("rotated for 180degrees for black...");
+                c.transform.RotateAround(pos, transform.up, -180f);
+            }
+            aiController.CheckMoves();
+        }
+    }
+
+    public void SetGameState(GameState state)
+    {
+        this.state = state;
+    }
+
+    public void PauseGame()
+    {
+        SetGameState(GameState.WaitingForInput);
+    }
+
+    public void ResumeGame()
+    {
+        SetGameState(GameState.Play);
+    }
+
+    [System.Serializable]
+    public struct SaveData
+    {
+        public string GameTypeing;
+        public string WhiteToMove; //Who's turn is it?
+        public string states; // What is the current state of the game
+        //public List<moves> moved;
+
+        public SaveData(GameType gameType, bool IsWhiteToMove, GameState state, Stack<Move> moves)
+        {
+            this.GameTypeing = Enum.GetName(typeof(GameType), gameType);
+            this.WhiteToMove = IsWhiteToMove == true ? "White" : "Black";
+            this.states = Enum.GetName(typeof(GameState), state);
+            //this.moved = moves;
+        }
+    }
+
+
+    public void SaveGame()
+    {
+        string filename;
+        SaveManager sv = new SaveManager();
+        if (GameFileName == null)
+        {
+                string original = Application.persistentDataPath + "/" + "saved.json";
+                GameFileName = original;
+                while (File.Exists(GameFileName))
+                {
+                    filename = Path.GetFileNameWithoutExtension(original) + RandomString() + ".json";
+                    GameFileName = Application.persistentDataPath + "/" + filename;
+                }
+        }
+        //saveing = new SaveManager()
+        sv.NewGame(gameType);
+        sv.initialize(GameFileName);
+        sv.SaveGame();
+        //SaveData saveData = new SaveData(gameType, IsWhiteToMove, state, GameHistory);
+        //string saveJSON = JsonUtility.ToJson(saveData);
+        //string filepath = "";
+        //string filename;
+        //int t = 0;
+        //if (GameFileName == null)
+        //{
+        //    string original = Application.persistentDataPath + "/" + "saved.json";
+        //    GameFileName = original;
+        //    while (File.Exists(GameFileName))
+        //    {
+        //        filename = Path.GetFileNameWithoutExtension(original) + RandomString() + ".json";
+        //        GameFileName = Application.persistentDataPath + "/" + filename;
+        //    }
+
+        //}
+
+        //foreach (ISaveable savedObject in saveableObjects)
+        //{
+        //    savedObject.SaveData(saveData);
+        //}
+        //filepath = GameFileName;
+        //using (StreamWriter sw = new StreamWriter(filepath))
+        //{
+        //    sw.WriteLine(saveJSON);
+        //}
+    }
+
+    public string RandomString()
+    {
+        string myString = "";
+        const string glyphs = "abcdefghijklmnopqrstuvwxyz0123456789"; //add the characters you want
+        //Then after declaring your string variable(here myString), do this:
+
+        int charAmount = UnityEngine.Random.Range(4, 6); //set those to the minimum and maximum length of your string
+        for (int i = 0; i < charAmount; i++)
+        {
+            myString += glyphs[UnityEngine.Random.Range(0, glyphs.Length)];
+        }
+        return myString;
+    }
+
+    public bool IsGameInProgress()
+    {
+        if (state == GameState.StopAI)
+            SetGameState(GameState.Play);
+        return state == GameState.Play;
+    }
+
+    private void CreatePiecesFromLayout(BoardLayout[] layouts)
+    {
+        pieceWithId = new Dictionary<int, Piece>();
+
+        foreach (BoardLayout layout in layouts) 
+        { 
+            for (int i = 0; i < layout.GetPiecesCount(); i++)
+            {
+                Vector3Int squareCoords = layout.GetSquareCoordsAtIndex(i);
+                TeamColor team = layout.GetSquareTeamColorAtIndex(i);
+                string typeName = layout.GetSquarePieceNameAtIndex(i);
+
+                Type type = Type.GetType(typeName);
+                CreatePieceAndInitialize(squareCoords, team, type, false);
+            }
+        }
+    }
+
+    public int pieceId = 0;
+
+    public void TakeBackPromotedPiece()
+    {
+        pieceWithId.Remove(pieceId);
+        pieceId--;
+    }
+
+
+    private int num;
+    public Piece CreatePieceAndInitialize(Vector3Int squareCoords, TeamColor team, Type type, bool inSearch)
+    {
+        pieceId++;
+        ChessPlayer player = team == TeamColor.White ? WhitePlayer : BlackPlayer;
+        Piece newPiece = pieceCreator.CreatePiece(type).GetComponent<Piece>();
+        newPiece.SetData(squareCoords, team, board, player, pieceId);
+
+        Material teamMaterial = pieceCreator.GetTeamMaterial(team);
+        newPiece.SetMaterial(teamMaterial);
+
+        board.SetPieceOnBoard(squareCoords, newPiece);
+
+        ChessPlayer currentPlayer = team == TeamColor.White ? WhitePlayer : BlackPlayer;
+        currentPlayer.AddPiece(newPiece, inSearch);
+
+        pieceWithId.Add(pieceId, newPiece);
+
+        return newPiece;
+    }
+
+    private void GenerateAllPossiblePlayerMoves(ChessPlayer player)
+    {
+        player.GenerateAllPossibleMoves();
+        player.CheckEnPassant();
+    }
+
+    public bool IsTeamTurnActive(TeamColor team)
+    {
+        return ActivePlayer.team == team;
+    }
+
+    public void EndTurn(bool inSearch, bool changeActive)
+    {
+    	//if (state != GameState.WaitingForInput)  hopefully this old bug is not there again
+        GenerateAllPossiblePlayerMoves(ActivePlayer);
+        GenerateAllPossiblePlayerMoves(GetOpponentToPlayer(ActivePlayer));
+
+        int val = CheckIfGameIsFinished(inSearch);
+        if (val == 1 || val == 3)
+        {
+            if (val == 1 && !inSearch)
+            {
+                EndGame();
+                return;
+            }
+            else if (val == 3 && !inSearch)
+            {
+                DeclareDraw(" (insufficient material)");
+                return;
+            }
+            else if (changeActive)
+                ChangeActiveTeam();
+        }
+        else if (changeActive)
+            ChangeActiveTeam();
+
+        if (gameType == GameType.Ai && state != GameState.Init) 
+        { 
+            if(!inSearch && ActivePlayer.team == TeamColor.Black)
+            {
+                aiController.CheckMoves();
+            }
+        }
+        else if (gameType == GameType.AiWhite && state != GameState.Init)
+        {
+            if (!inSearch && ActivePlayer.team == TeamColor.White)
+            {
+                aiController.CheckMoves();
+            }
+        }
+        
+        else if (!inSearch) //TODO: add the switch sides after as a yes/no setting (in later version...)
+        {  //Switch sides after each turn... Robert Koernke 11/15/2021
+            if (state != GameState.Init && autoRotateCamera) 
+            { 
+                Vector3 pos = new Vector3(-2.981f, -15.0f, 0.0f);
+                foreach (Camera c in Camera.allCameras)
+                    c.transform.RotateAround(pos, transform.up, -180.0f);
+            }
+        }
+
+        if (!inSearch)
+        {
+            NotationPanel.Instance.UpdateNotation();
+            SaveGame();
+            //SaveManager.Instance.SaveGame();
+            
+        }
+
+    }
+
+    public void LikeEndTurn()
+    {
+        if (CheckIfGameIsFinished(false) == 1)
+        {
+            EndGame();
+            return;
+        }
+        else
+        {
+            //ChangeActiveTeam();
+        }
+    }
+
+    public static readonly int[,,] boardints =
+    {
+            {
+                { 1 , 0 , 1  , 0    },
+                { 0,  1,  0,  1   },
+                { 1 , 0 , 1  , 0    },
+                { 0,  1,  0,  1   },
+                { 1 , 0 , 1  , 0    },
+                { 0,  1,  0,  1   },
+                { 1 , 0 , 1  , 0    },
+                { 0,  1,  0,  1   },
+            },
+            {
+                { 0,  1,  0,  1   },
+                { 1 , 0 , 1  , 0    },
+                { 0,  1,  0,  1   },
+                { 1 , 0 , 1  , 0    },
+                { 0,  1,  0,  1   },
+                { 1 , 0 , 1  , 0    },
+                { 0,  1,  0,  1   },
+                { 1 , 0 , 1  , 0    },
+            },
+            {
+                { 1 , 0 , 1  , 0    },
+                { 0,  1,  0,  1   },
+                { 1 , 0 , 1  , 0    },
+                { 0,  1,  0,  1   },
+                { 1 , 0 , 1  , 0    },
+                { 0,  1,  0,  1   },
+                { 1 , 0 , 1  , 0    },
+                { 0,  1,  0,  1   },
+            },
+            {
+                { 0,  1,  0,  1   },
+                { 1 , 0 , 1  , 0    },
+                { 0,  1,  0,  1   },
+                { 1 , 0 , 1  , 0    },
+                { 0,  1,  0,  1   },
+                { 1 , 0 , 1  , 0    },
+                { 0,  1,  0,  1   },
+                { 1 , 0 , 1  , 0    },
+            },
+        };
+
+
+    public bool IsCheck { get; private set; }
+
+    public int CheckIfGameIsFinished(bool inSearch)
+    {
+        IsCheck = false;
+
+        Piece[] kingAttackingPieces = ActivePlayer.GetPieceAtackingOppositePiceOfType<King>();
+        if (kingAttackingPieces.Length > 0)
+        {
+            IsCheck = true;
+
+            ChessPlayer oppositePlayer = GetOpponentToPlayer(ActivePlayer);
+            Piece attackedKing = oppositePlayer.GetPiecesOfType<King>().FirstOrDefault();
+
+            oppositePlayer.RemoveMovesEnablingAttakOnPieceOfType<King>(ActivePlayer, attackedKing);
+
+            int avaliableKingMoves = attackedKing.avaliableMoves.Count;
+
+            if (avaliableKingMoves == 0)
+            {
+                bool canCoverKing = oppositePlayer.CanHidePieceFromAttack<King>(ActivePlayer);
+                if (!canCoverKing)
+                {
+                    if (!inSearch)
+                    {
+                        Move m = board.ChessController.GameHistory.Pop();
+                        m.notation += "++"; //Checkmate symbol
+                        board.ChessController.GameHistory.Push(m);
+                    }
+                    return 1;
+                }
+            }
+
+            if (!inSearch) 
+            {  // Add check plus sign
+                Move m = board.ChessController.GameHistory.Pop();
+                m.notation += "+"; //Check symbol
+                board.ChessController.GameHistory.Push(m);
+                
+                if (state != GameState.Init) 
+                { 
+                    UIManager.OnCheck();
+                }
+            }
+        }
+
+        // Check if 5-times the same position.  Draw will be forced!
+
+        // not-active sufficiency  .... active suffiency...
+        // Check if insufficient material 
+        if (!SuffiencientMaterial(ActivePlayer))
+            if (!SuffiencientMaterial(GetOpponentToPlayer(ActivePlayer)))
+            {
+                if (!inSearch)
+                {
+                    Move m = board.ChessController.GameHistory.Pop();
+                    m.notation += "="; //Draw symbol
+                    board.ChessController.GameHistory.Push(m);
+                }
+                return 3;
+            }
+        return 0;
+    }
+
+    private bool SuffiencientMaterial(ChessPlayer player)
+    {
+        // 
+        // Any Pawns? 1 is enough
+        // Any Rooks? 1 is enough
+        // Any Queens? 1 is enough
+        // Knights (How many 2?)
+        // Bishops (You need 2, but on opposite colors)
+        bool sufficient = false;
+        Piece[] pawns = player.GetPiecesOfType<Pawn>();
+        if (pawns.Count() > 0)
+            sufficient = true;
+        else
+        { //No pawns
+            Piece[] rooks = player.GetPiecesOfType<Rook>();
+            if (rooks.Count() > 0)
+                sufficient = true;
+            else //No Rooks
+            {
+                Piece[] queens = player.GetPiecesOfType<Queen>();
+                if (queens.Count() > 0)
+                    sufficient = true;
+                else //No Queens either
+                { // Ok lets see how many knights and bishops we have
+                    Piece[] knights = player.GetPiecesOfType<Knight>();
+                    Piece[] bishops = player.GetPiecesOfType<Bishop>();
+                    int knightsbishCount = knights.Count() + bishops.Count();
+                    switch (knightsbishCount)
+                    {
+                        case 2:
+                            // We are dealing with just two pieces and the Kings.
+                            if (bishops.Count() == 2) //oh oh we just have two bishops
+                            { //Determine color of the square... of 0 and 1
+                                if (boardints[bishops[0].occupiedSquare.x, bishops[0].occupiedSquare.y, bishops[0].occupiedSquare.z] !=
+                                    boardints[bishops[1].occupiedSquare.x, bishops[1].occupiedSquare.y, bishops[1].occupiedSquare.z])
+                                    sufficient = true; // The two bishops stand on different colors
+                            }
+                            else // OK, we are left with a Knight and a bishop passed, or two knights... I'm going to let two knights go here.
+                                sufficient = true;
+                            break;
+                        case 3:
+                        case 4:
+                        case 5:
+                        case 6:
+                        case 7:
+                        case 8: // 3 or more... we are good!
+                            sufficient = true;
+                            break;
+                    }
+                }
+            }
+        } //Can you checkmate with two same color bishops and two kings?  i doubt it.?!?  The forking factor is huge with Knights. Endgames with just bishops? I guess I haven't seen enough of them.  There is a whole new game notion with having two-kings.
+        //Yes it has been tested... All of the above are true cases in the standard-variant of the game.
+
+        return sufficient;
+    }
+
+    /// <summary>
+    /// Button only available only in two-player mode
+    /// </summary>
+    public void DeclareDraw()
+    {
+        DeclareDraw("");
+    }
+
+    public void DeclareDraw(string s)
+    {
+        SetGameState(GameState.Finished);
+
+        Move m = board.ChessController.GameHistory.Pop();
+        m.notation += "= " + "\r\n" + "Draw Declared";
+        board.ChessController.GameHistory.Push(m);
+
+        float wins = PlayerPrefs.GetFloat(Consts.PLAYER_WINS_COUNT, 0) + .5f;
+        int gamesPlayed = PlayerPrefs.GetInt(Consts.PLAYER_GAME_COUNT, 0) + 1;
+
+        PlayerPrefs.SetFloat(Consts.PLAYER_WINS_COUNT, wins);
+        PlayerPrefs.SetInt(Consts.PLAYER_GAME_COUNT, gamesPlayed);
+
+        UIManager.OnGameFinished("Draw" + s);
+    }
+
+    private void EndGame()
+    {
+        SetGameState(GameState.Finished);
+        
+        float wins = PlayerPrefs.GetFloat(Consts.PLAYER_WINS_COUNT, 0) + 1;
+        int gamesPlayed = PlayerPrefs.GetInt(Consts.PLAYER_GAME_COUNT, 0) + 1;
+        
+        PlayerPrefs.SetFloat(Consts.PLAYER_WINS_COUNT, wins);
+        PlayerPrefs.SetInt(Consts.PLAYER_GAME_COUNT, gamesPlayed);
+
+        UIManager.OnGameFinished(ActivePlayer.team.ToString() + " won");
+    }
+
+    public void RestartGame()
+    {
+        if (!IsWhiteToMove && (gameType == GameType.Solo || gameType == GameType.AiWhite))
+        { //Here most likely we need to move the board around...
+            Vector3 pos = new Vector3(-2.981f, -15.0f, 0.0f);
+            foreach (Camera c in Camera.allCameras)
+                c.transform.RotateAround(pos, transform.up, -180.0f);
+        }
+        DestroyPieces();
+        board.OnGameRestarted();
+        WhitePlayer.OnGameRestarted();
+        BlackPlayer.OnGameRestarted();
+        StartNewGame();
+    }
+
+    public void UndoMove()
+    {
+        if (state == GameState.Init)
+        {
+            Debug.Log("Game inializing");
+            return;
+        }
+
+        if (GameHistory.Count > 0)
+        {
+            Move m;
+            if (((gameType == GameType.Ai) && state == GameState.Play) || ((gameType == GameType.AiWhite) && state == GameState.Play))
+            {
+                // Remove AI Move
+                m = GameHistory.Pop();
+                board.UndoMove(m, false, false);
+
+                // Now remove the player's move
+                m = GameHistory.Pop();
+                board.UndoMove(m, false, false);
+            }
+            else if (state == GameState.AiSearch)
+            {
+                // In this situation, we need to remove the current move, before the AI plays.  And change the current player.
+                aiController.CancelSearch();
+                SetGameState(GameState.StopAI);
+            }
+            else //just remove 
+            {
+                m = GameHistory.Pop();
+                board.UndoMove(m, true, false);
+            }
+        }
+    }
+
+    public void JustUndoMove(Move n)
+    {
+        Move m;
+        m = GameHistory.Pop();
+        board.UndoMove(m, true, false);
+        board.MakeMove(n, false, false);
+    }
+
+    public void DestroyPieces()
+    {
+        DestroyTeamPieces(WhitePlayer);
+        DestroyTeamPieces(BlackPlayer);
+    }
+
+    private void DestroyTeamPieces(ChessPlayer player)
+    {
+        foreach(Piece p in player.activePieces)
+        {
+            Destroy(p.gameObject);
+        }
+    }
+
+    public bool IsWhiteToMove { get; private set; }
+
+    public void ChangeActiveTeam()
+    {
+        ActivePlayer = ActivePlayer == WhitePlayer ? BlackPlayer : WhitePlayer;
+        IsWhiteToMove = ActivePlayer == WhitePlayer;
+    }
+
+    private ChessPlayer GetOpponentToPlayer(ChessPlayer player)
+    {
+        return player == WhitePlayer ? BlackPlayer : WhitePlayer;
+    }
+
+    internal void OnPieceRemoved(Piece piece, bool inSearch)
+    {
+        ChessPlayer pieceOwner = (piece.team == TeamColor.White) ? WhitePlayer : BlackPlayer;
+        pieceOwner.RemovePiece(piece, inSearch);
+    }
+
+    internal void RemoveMovesEnablingAttakOnPieceOfType<T>(Piece piece) where T : Piece
+    {
+        ActivePlayer.RemoveMovesEnablingAttakOnPieceOfType<T>(GetOpponentToPlayer(ActivePlayer), piece);
+    }
+
+    public void OnSaveGameButton()
+    {
+        if (state == GameState.Play) 
+        {
+            //popup dialog to ask with what name...
+            renamePanel.Instance2.txFileName = ChessGameController.GameFileName;
+            renamePanel.Instance2.Show();
+
+            //SaveManager.Instance.SaveGame();
+        }
+        else
+        {
+            Debug.Log("Save unsupported in this state");
+        }
+    }
+
+
+    void ISaveable.SaveData(GameSaveData data)
+    {
+        Debug.Log("Saving data");
+
+        //data.GameHistory = GameHistory;
+
+        if (GameHistory != null) 
+        { 
+            List<Move> gameMoves = new List<Move>(GameHistory);
+            gameMoves.Reverse();
+            data.gameHistory = gameMoves;
+        }
+    }
+
+    public void LoadData(GameSaveData data)
+    {
+
+    }
+}
+
+
